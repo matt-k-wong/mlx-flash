@@ -52,6 +52,17 @@ We use a **Model Predictive Controller** to maximize tokens/second:
 
 See [QUALITY.md](docs/QUALITY.md) for the full proof suite.
 
+### Measured Throughput (Apple M4 16 GB, `mlx 0.31.2`, `mlx_lm 0.31.3`)
+
+Measured via `benchmarks/measure_throughput.py --prompt-tokens 128 --gen-tokens 64 --runs 3` on cached `mlx-community/Qwen2.5-1.5B-Instruct-4bit`:
+
+| Mode | Load (s) | Prefill (tok/s) | Decode (tok/s) | Peak RSS (MB) | Peak Metal (MB) |
+|---|---:|---:|---:|---:|---:|
+| Baseline (standard MLX) | 0.47 | 769.2 | 101.1 | 1112.1 | 1022.6 |
+| **Flash (`mlx-flash`)** | **0.38** | 577.1 | 51.1 | **1081.8** | **849.5** (-17%) |
+
+*(On small models that already fit comfortably in RAM, Flash mode trades decode throughput for lower Peak Metal memory; on 30B+ models that exceed RAM, Flash mode avoids OOM/swap thrashing.)*
+
 ### Reproducible Throughput Benchmarks
 
 Use [`benchmarks/measure_throughput.py`](benchmarks/measure_throughput.py) to measure cold-start load time, prefill tok/s, decode tok/s, peak process RSS, and peak Metal memory on your own hardware and emit a Markdown table or JSON report:
