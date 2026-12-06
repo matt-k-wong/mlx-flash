@@ -42,7 +42,7 @@ We use a **Model Predictive Controller** to maximize tokens/second:
 
 ---
 
-## 🏆 Quality & Bit-Parity
+## 🏆 Quality, Bit-Parity & Benchmarks
 
 `mlx-flash` is a **zero-compromise** engine. We have proven quality through:
 
@@ -51,6 +51,22 @@ We use a **Model Predictive Controller** to maximize tokens/second:
 3.  **Passkey Retrieval**: Verified 100% accuracy on context retrieval tests hidden 1,000+ tokens deep in quantized disk storage.
 
 See [QUALITY.md](docs/QUALITY.md) for the full proof suite.
+
+### Reproducible Throughput Benchmarks
+
+Use [`benchmarks/measure_throughput.py`](benchmarks/measure_throughput.py) to measure cold-start load time, prefill tok/s, decode tok/s, peak process RSS, and peak Metal memory on your own hardware and emit a Markdown table or JSON report:
+
+```bash
+# Flash streaming mode
+python benchmarks/measure_throughput.py \
+  --model mlx-community/Llama-3.2-1B-Instruct-4bit \
+  --prompt-tokens 256 --gen-tokens 64 --flash --json-out flash.json
+
+# Baseline mlx-lm comparison
+python benchmarks/measure_throughput.py \
+  --model mlx-community/Llama-3.2-1B-Instruct-4bit \
+  --prompt-tokens 256 --gen-tokens 64 --no-flash --json-out baseline.json
+```
 
 ---
 
