@@ -39,8 +39,11 @@ class StreamingProxy(nn.Module):
         self.engine.registry.dispatch("on_layer_start", ctx, self.layer)
         
         # 2. Execute layer logic via the assigned strategy
-        # The PipeliningHook injects the correct strategy into the context
-        strategy = ctx.metadata.get(f'strategy_{self.layer_idx}', self.engine.default_strategy)
+        # PipeliningHook populates engine.layer_strategies (and/or ctx.metadata)
+        strategy = (
+            ctx.metadata.get(f'strategy_{self.layer_idx}')
+            or self.engine.layer_strategies.get(self.layer_idx, self.engine.default_strategy)
+        )
         h = strategy.execute(ctx, self.layer)
         
         # 3. Trigger post-layer hooks
@@ -85,6 +88,7 @@ class FlashEngine(nn.Module):
         
         # The default strategy for math execution (handles sync + profiler intervals)
         self.default_strategy = StandardStrategy()
+        self.layer_strategies: Dict[int, LayerStrategy] = {}
         
         # Reset profiler
         try:

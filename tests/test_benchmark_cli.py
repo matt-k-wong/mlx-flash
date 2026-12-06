@@ -13,7 +13,10 @@ import unittest
 from pathlib import Path
 
 from benchmarks.measure_throughput import (
+    BYTES_PER_MB,
     BenchmarkResult,
+    _get_metal_peak_memory_mb,
+    _reset_metal_peak_memory,
     aggregate_results,
     build_arg_parser,
     compute_throughput_metrics,
@@ -185,6 +188,36 @@ class TestMeasureThroughputCLI(unittest.TestCase):
             self.assertEqual(len(payload["summary"]), 1)
             self.assertEqual(len(payload["runs"]), 1)
             self.assertEqual(payload["runs"][0]["model"], "demo-model")
+
+    def test_metal_peak_helpers_prefer_top_level_mx(self) -> None:
+        from types import SimpleNamespace
+
+        calls: list[str] = []
+        mock_mx = SimpleNamespace(
+            reset_peak_memory=lambda: calls.append("mx.reset"),
+            get_peak_memory=lambda: (calls.append("mx.peak") or 10 * BYTES_PER_MB),
+            metal=SimpleNamespace(
+                reset_peak_memory=lambda: calls.append("metal.reset"),
+                get_peak_memory=lambda: (calls.append("metal.peak") or 20 * BYTES_PER_MB),
+            ),
+        )
+        _reset_metal_peak_memory(mock_mx)
+        peak = _get_metal_peak_memory_mb(mock_mx)
+        self.assertEqual(calls, ["mx.reset", "mx.peak"])
+        self.assertAlmostEqual(peak, 10.0)
+
+        # Fallback to mx.metal on older MLX without top-level functions
+        calls.clear()
+        legacy_mx = SimpleNamespace(
+            metal=SimpleNamespace(
+                reset_peak_memory=lambda: calls.append("metal.reset"),
+                get_peak_memory=lambda: (calls.append("metal.peak") or 20 * BYTES_PER_MB),
+            ),
+        )
+        _reset_metal_peak_memory(legacy_mx)
+        legacy_peak = _get_metal_peak_memory_mb(legacy_mx)
+        self.assertEqual(calls, ["metal.reset", "metal.peak"])
+        self.assertAlmostEqual(legacy_peak, 20.0)
 
 
 if __name__ == "__main__":

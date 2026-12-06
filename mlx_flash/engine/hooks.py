@@ -175,6 +175,8 @@ class PipeliningHook(InferenceHook):
             
             strategy = self._moe_strategy if is_moe else self._dense_strategy
             ctx.metadata[f'strategy_{i}'] = strategy
+            if hasattr(ctx.engine, 'layer_strategies'):
+                ctx.engine.layer_strategies[i] = strategy
 
     def on_layer_start(self, ctx: ExecutionContext, layer: nn.Module):
         if self._executor:

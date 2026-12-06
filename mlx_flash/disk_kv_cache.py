@@ -260,14 +260,24 @@ class DiskKVCache(KVCache):
         if n <= 0:
             return 0
         self.offset -= n
-        # Rewrite headers to reflect the shorter sequence
-        if self.fd_k is not None:
-            self._write_header(self.fd_k, "keys", self.offset, self.k_shape)
-            self._write_header(self.fd_v, "values", self.offset, self.v_shape)
-            self.fd_k.flush()
-            self.fd_v.flush()
-            # Reload trimmed arrays
+        # Truncate files and rewrite headers to reflect the shorter sequence so
+        # subsequent update_and_fetch() appends at the true trimmed EOF.
+        if self.fd_k is not None and self.fd_v is not None:
+            assert self.k_shape is not None and self.v_shape is not None
             if self.offset > 0:
+                header_bytes = 8 + self.header_pad_size
+                k_data_bytes = (
+                    self.offset * self.k_shape[0] * self.k_shape[1] * self.k_shape[3] * self.bytes_per_elem
+                )
+                v_data_bytes = (
+                    self.offset * self.v_shape[0] * self.v_shape[1] * self.v_shape[3] * self.bytes_per_elem
+                )
+                self.fd_k.truncate(header_bytes + k_data_bytes)
+                self.fd_v.truncate(header_bytes + v_data_bytes)
+                self._write_header(self.fd_k, "keys", self.offset, self.k_shape)
+                self._write_header(self.fd_v, "values", self.offset, self.v_shape)
+                self.fd_k.flush()
+                self.fd_v.flush()
                 dtype = self.keys.dtype if self.keys is not None else mx.float16
                 loaded_k = mx.load(str(self.k_path))
                 loaded_v = mx.load(str(self.v_path))
@@ -277,6 +287,9 @@ class DiskKVCache(KVCache):
                 self.keys = lazy_k_t.transpose(1, 2, 0, 3).astype(dtype)
                 self.values = lazy_v_t.transpose(1, 2, 0, 3).astype(dtype)
             else:
+                self._rewrite_empty()
+                self.fd_k.flush()
+                self.fd_v.flush()
                 self.keys = None
                 self.values = None
         return n

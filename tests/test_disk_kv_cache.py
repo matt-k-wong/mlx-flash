@@ -127,6 +127,35 @@ class TestTrim:
         assert cache.offset == 5
         cache.close()
 
+    def test_trim_then_append_preserves_new_data(self, kv_dir):
+        cache = DiskKVCache(layer_idx=0, cache_dir=kv_dir)
+        k1 = mx.ones((1, 4, 4, 64), dtype=mx.float32) * 1.0
+        v1 = mx.ones((1, 4, 4, 64), dtype=mx.float32) * 2.0
+        cache.update_and_fetch(k1, v1)
+
+        assert cache.trim(2) == 2
+        assert cache.offset == 2
+
+        k2 = mx.ones((1, 4, 1, 64), dtype=mx.float32) * 99.0
+        v2 = mx.ones((1, 4, 1, 64), dtype=mx.float32) * 77.0
+        out_k, out_v = cache.update_and_fetch(k2, v2)
+        mx.eval(out_k, out_v)
+
+        assert out_k.shape == (1, 4, 3, 64)
+        assert float(mx.mean(out_k[:, :, :2, :])) == pytest.approx(1.0)
+        assert float(mx.mean(out_k[:, :, 2:, :])) == pytest.approx(99.0)
+        assert float(mx.mean(out_v[:, :, 2:, :])) == pytest.approx(77.0)
+
+        # Full trim to zero followed by append must also work cleanly
+        assert cache.trim(3) == 3
+        assert cache.offset == 0
+        assert cache.empty()
+        out_k2, _ = cache.update_and_fetch(k2, v2)
+        mx.eval(out_k2)
+        assert out_k2.shape == (1, 4, 1, 64)
+        assert float(mx.mean(out_k2)) == pytest.approx(99.0)
+        cache.close()
+
 
 class TestStateProp:
     def test_state_getter(self, kv_dir):

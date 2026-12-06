@@ -233,7 +233,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _reset_metal_peak_memory(mx: Any) -> None:
-    for fn_owner in (getattr(mx, "metal", None), mx):
+    for fn_owner in (mx, getattr(mx, "metal", None)):
         reset_fn = getattr(fn_owner, "reset_peak_memory", None)
         if callable(reset_fn):
             reset_fn()
@@ -241,7 +241,7 @@ def _reset_metal_peak_memory(mx: Any) -> None:
 
 
 def _get_metal_peak_memory_mb(mx: Any) -> float | None:
-    for fn_owner in (getattr(mx, "metal", None), mx):
+    for fn_owner in (mx, getattr(mx, "metal", None)):
         peak_fn = getattr(fn_owner, "get_peak_memory", None)
         if callable(peak_fn):
             return float(peak_fn()) / BYTES_PER_MB

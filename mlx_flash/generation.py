@@ -331,8 +331,8 @@ class FlashLLM(nn.Module):
             if i not in self._materialized_layers:
                 self._materialized_layers.append(i)
                 
-            try: mem_active = mx.metal.get_active_memory()
-            except AttributeError: mem_active = mx.get_active_memory()
+            try: mem_active = mx.get_active_memory()
+            except AttributeError: mem_active = mx.metal.get_active_memory()
 
             while self._materialized_layers and mem_active > budget_bytes:
                 oldest = self._materialized_layers.pop(0)
@@ -340,8 +340,8 @@ class FlashLLM(nn.Module):
                 gc.collect()
                 try: 
                     mx.synchronize()
-                    mem_active = mx.metal.get_active_memory()
-                except AttributeError: mem_active = mx.get_active_memory()
+                    mem_active = mx.get_active_memory()
+                except AttributeError: mem_active = mx.metal.get_active_memory()
             
             if self.mmap_cache:
                 ranges = self.mmap_cache.get_layer_ranges(i)

@@ -51,3 +51,20 @@ def test_prefill_mask_correctness(tmp_model_dir):
     logits = flash_model(tokens, cache=cache)
     assert logits.shape[1] == tokens.shape[1]
     assert not mx.isnan(logits).any()
+
+
+def test_pipelining_hook_assigns_strategies_to_engine(tmp_model_dir):
+    """Verify PipeliningHook populates engine.layer_strategies so StreamingProxy uses them."""
+    from mlx_flash.engine.engine import FlashEngine
+    from mlx_flash.engine.strategies import PipelinedDenseStrategy
+
+    model, tokenizer = mlx_lm.load(str(tmp_model_dir), lazy=True)
+    cfg = FlashConfig(enabled=True, pipelined_execution=True)
+    engine = FlashEngine(model, tokenizer, cfg, model_path=tmp_model_dir)
+
+    tokens = mx.array([[1, 2, 3]])
+    logits = engine(tokens)
+    mx.eval(logits)
+
+    assert len(engine.layer_strategies) == len(engine.layers)
+    assert all(isinstance(s, PipelinedDenseStrategy) for s in engine.layer_strategies.values())

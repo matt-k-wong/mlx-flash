@@ -24,14 +24,16 @@ def metal_active_mb() -> float:
     gc.collect()
     try:
         mx.synchronize()
-        return mx.metal.get_active_memory() / 1e6
+        fn = getattr(mx, "get_active_memory", None) or mx.metal.get_active_memory
+        return fn() / 1e6
     except AttributeError:
         return -1.0  # MLX too old; can't measure
 
 
 def metal_peak_mb() -> float:
     try:
-        return mx.metal.get_peak_memory() / 1e6
+        fn = getattr(mx, "get_peak_memory", None) or mx.metal.get_peak_memory
+        return fn() / 1e6
     except AttributeError:
         return -1.0
 

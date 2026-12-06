@@ -40,6 +40,22 @@ def test_apply_flash_patch_enabled_clobbers_metal():
     
     remove_flash_patch()
 
+
+def test_remove_flash_patch_restores_stream_generate():
+    """Verify remove_flash_patch restores mlx_lm.stream_generate as well as load."""
+    remove_flash_patch()
+
+    orig_load = mlx_lm.load
+    orig_stream_generate = mlx_lm.stream_generate
+
+    apply_flash_patch(FlashConfig(enabled=True))
+    assert mlx_lm.load is not orig_load
+    assert mlx_lm.stream_generate is not orig_stream_generate
+
+    remove_flash_patch()
+    assert mlx_lm.load is orig_load
+    assert mlx_lm.stream_generate is orig_stream_generate
+
 @pytest.mark.real_model
 def test_integration_stream_generate_has_text_attr(tmp_model_dir):
     """Verify that patch -> stream_generate yields objects with .text."""

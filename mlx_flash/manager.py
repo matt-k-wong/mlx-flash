@@ -59,13 +59,13 @@ class FlashManager:
     def _apply_wired_limit(self):
         """Set Metal wired memory limit based on RAM budget."""
         limit_bytes = int(self.config.ram_budget_gb * 1024 * 1024 * 1024)
-        try:
-            mx.metal.set_wired_limit(limit_bytes)
+        setter = getattr(mx, "set_wired_limit", None)
+        if setter is None:
+            setter = getattr(getattr(mx, "metal", None), "set_wired_limit", None)
+        if setter is not None:
+            setter(limit_bytes)
             if self.config.debug:
                 print(f"[flash] Metal wired limit set to {self.config.ram_budget_gb:.1f} GB")
-        except AttributeError:
-            # Older MLX versions might not have this
-            pass
 
     def load(self, model_path: str | Path) -> tuple[FlashEngine, Any]:
         """
@@ -131,12 +131,16 @@ class FlashManager:
         # If the monkey-patch is active, mx.metal.set_wired_limit may be a
         # no-op lambda.  Use the saved original when available.
         with contextlib.suppress(AttributeError, Exception):
+            fallback_setter = getattr(mx, "set_wired_limit", None) or getattr(
+                getattr(mx, "metal", None), "set_wired_limit", None
+            )
             try:
                 from .integration.lmstudio import _ORIGINAL_SET_WIRED_LIMIT
-                setter = _ORIGINAL_SET_WIRED_LIMIT or mx.metal.set_wired_limit
+                setter = _ORIGINAL_SET_WIRED_LIMIT or fallback_setter
             except ImportError:
-                setter = mx.metal.set_wired_limit
-            setter(0)
+                setter = fallback_setter
+            if setter is not None:
+                setter(0)
 
         if self.model is not None and hasattr(self.model, 'mmap_cache') and self.model.mmap_cache:
             import contextlib

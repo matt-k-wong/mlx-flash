@@ -4,6 +4,7 @@ import pathlib
 from ..config import FlashConfig
 
 _ORIGINAL_LOAD = None
+_ORIGINAL_STREAM_GEN = None
 _ORIGINAL_SET_CACHE_LIMIT = None
 _ORIGINAL_SET_WIRED_LIMIT = None
 
@@ -11,7 +12,7 @@ def apply_flash_patch(config: FlashConfig | None = None) -> None:
     """
     Monkey-patch mlx_lm to be Flash-compatible.
     """
-    global _ORIGINAL_LOAD
+    global _ORIGINAL_LOAD, _ORIGINAL_STREAM_GEN
     global _ORIGINAL_SET_CACHE_LIMIT, _ORIGINAL_SET_WIRED_LIMIT
 
     if config is None:
@@ -55,7 +56,8 @@ def apply_flash_patch(config: FlashConfig | None = None) -> None:
         return model, tokenizer
 
     # Patch GENERATE for Disk KV injection
-    original_stream_gen = mlx_lm.stream_generate
+    _ORIGINAL_STREAM_GEN = mlx_lm.stream_generate
+    original_stream_gen = _ORIGINAL_STREAM_GEN
     original_gen = mlx_lm.generate
 
     def _flash_stream_generate(*args, **kwargs):
@@ -108,9 +110,8 @@ def apply_flash_patch(config: FlashConfig | None = None) -> None:
 
 def remove_flash_patch() -> None:
     """Restore the original state."""
-    global _ORIGINAL_LOAD
+    global _ORIGINAL_LOAD, _ORIGINAL_STREAM_GEN
     global _ORIGINAL_SET_CACHE_LIMIT, _ORIGINAL_SET_WIRED_LIMIT
-    global _ORIGINAL_STREAM_GEN, _ORIGINAL_GEN
     
     if _ORIGINAL_LOAD is None:
         return
@@ -120,6 +121,8 @@ def remove_flash_patch() -> None:
     
     # Restore original functions
     mlx_lm.load = _ORIGINAL_LOAD  # type: ignore
+    if _ORIGINAL_STREAM_GEN is not None:
+        mlx_lm.stream_generate = _ORIGINAL_STREAM_GEN  # type: ignore
         
     if _ORIGINAL_SET_CACHE_LIMIT:
         mx.metal.set_cache_limit = _ORIGINAL_SET_CACHE_LIMIT
@@ -127,6 +130,7 @@ def remove_flash_patch() -> None:
         mx.metal.set_wired_limit = _ORIGINAL_SET_WIRED_LIMIT
     
     _ORIGINAL_LOAD = None
+    _ORIGINAL_STREAM_GEN = None
     _ORIGINAL_SET_CACHE_LIMIT = None
     _ORIGINAL_SET_WIRED_LIMIT = None
 
