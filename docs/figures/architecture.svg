@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 350" width="800" height="350">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .sub { font-size: 12px; fill: #64748b; }
+    .tag { font-size: 10px; font-weight: 700; letter-spacing: 0.5px; }
+    .head { font-size: 13px; font-weight: 700; fill: #0f172a; }
+    .body { font-size: 11px; fill: #475569; }
+    .small { font-size: 10.5px; fill: #64748b; }
+  </style>
+  <rect x="1" y="1" width="798" height="348" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="28" y="34" class="title">mlx-flash — Holistic Weight Streaming &amp; Hybrid KV Architecture</text>
+  <text x="28" y="54" class="sub">Bit-exact layer streaming from NVMe SSD to Unified Memory on Apple Silicon MLX</text>
+
+  <!-- Box 1: NVMe SSD -->
+  <rect x="28" y="82" width="168" height="146" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="28" y="82" width="168" height="5" rx="2" fill="#2563eb"/>
+  <text x="42" y="106" class="tag" fill="#2563eb">STORAGE TIER</text>
+  <text x="42" y="126" class="head">NVMe SSD Store</text>
+  <text x="42" y="146" class="body">Native-precision shards</text>
+  <text x="42" y="162" class="body">Zero extra quantisation</text>
+  <text x="42" y="178" class="body">mmap + async prefetch</text>
+  <text x="42" y="206" class="small">30B–70B+ model weights</text>
+
+  <!-- Arrow 1->2 -->
+  <line x1="196" y1="155" x2="218" y2="155" stroke="#2563eb" stroke-width="1.8"/>
+  <polygon points="218,151 226,155 218,159" fill="#2563eb"/>
+
+  <!-- Box 2: MPC-Lite Scheduler -->
+  <rect x="226" y="82" width="174" height="146" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="226" y="82" width="174" height="5" rx="2" fill="#059669"/>
+  <text x="240" y="106" class="tag" fill="#059669">CONTROL LOOP</text>
+  <text x="240" y="126" class="head">MPC-Lite Scheduler</text>
+  <text x="240" y="146" class="body">Prefetches Layer N+1</text>
+  <text x="240" y="162" class="body">Token-bucket I/O pacing</text>
+  <text x="240" y="178" class="body">Active page cache pool</text>
+  <text x="240" y="206" class="small">&lt; 5% GPU stall overhead</text>
+
+  <!-- Arrow 2->3 -->
+  <line x1="400" y1="155" x2="422" y2="155" stroke="#059669" stroke-width="1.8"/>
+  <polygon points="422,151 430,155 422,159" fill="#059669"/>
+
+  <!-- Box 3: StreamingProxy / MLX GPU -->
+  <rect x="430" y="82" width="174" height="146" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="430" y="82" width="174" height="5" rx="2" fill="#7c3aed"/>
+  <text x="444" y="106" class="tag" fill="#7c3aed">APPLE SILICON GPU</text>
+  <text x="444" y="126" class="head">StreamingProxy</text>
+  <text x="444" y="146" class="body">Wraps native model layers</text>
+  <text x="444" y="162" class="body">Preserves RoPE &amp; masks</text>
+  <text x="444" y="178" class="body">Bit-exact mx.eval() parity</text>
+  <text x="444" y="206" class="small">0.0 loss delta vs. MLX</text>
+
+  <!-- Arrow 3->4 -->
+  <line x1="604" y1="155" x2="624" y2="155" stroke="#7c3aed" stroke-width="1.8"/>
+  <polygon points="624,151 632,155 624,159" fill="#7c3aed"/>
+
+  <!-- Box 4: Hybrid KV Cache -->
+  <rect x="632" y="82" width="140" height="146" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="632" y="82" width="140" height="5" rx="2" fill="#d97706"/>
+  <text x="646" y="106" class="tag" fill="#d97706">CONTEXT MEMORY</text>
+  <text x="646" y="126" class="head">Hybrid KV Cache</text>
+  <text x="646" y="146" class="body">Recent 128 tok: FP16</text>
+  <text x="646" y="162" class="body">Older ctx: 8-bit disk</text>
+  <text x="646" y="178" class="body">Per-block scaling</text>
+  <text x="646" y="206" class="small">100% passkey recall</text>
+
+  <!-- Bottom summary bar -->
+  <rect x="28" y="252" width="744" height="68" rx="8" fill="#f1f5f9"/>
+  <text x="48" y="278" class="head">End-to-End Parity &amp; Cold-Start Speedup</text>
+  <text x="48" y="298" class="small">Nemotron-30B (17.8 GB) on 16 GB MacBook Air: 0.8s Flash load vs. 4.1s OOM  ·  Verified on macOS ARM CI (Python 3.11 / 3.12)</text>
+</svg>

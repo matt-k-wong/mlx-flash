@@ -26,6 +26,8 @@
 
 ## 🏗️ Architecture: The Holistic Patch
 
+![mlx-flash Architecture](docs/figures/architecture.svg)
+
 Unlike previous iterations that attempted to re-implement the transformer loop manually, `mlx-flash` now uses a **Holistic Model Patching** architecture. 
 
 1. **Deep Tissue Patching**: We wrap the original model's layers in a `StreamingProxy`.
@@ -34,7 +36,7 @@ Unlike previous iterations that attempted to re-implement the transformer loop m
 
 ### The Control Loop (MPC-Lite)
 We use a **Model Predictive Controller** to maximize tokens/second:
-- **Baseline Estabishment**: On the first token ("Cold Start"), we establish a pristine compute baseline.
+- **Baseline Establishment**: On the first token ("Cold Start"), we establish a pristine compute baseline.
 - **Predictive Prefetch**: We predict the bandwidth demand of Layer N+1 while the GPU is still busy with Layer N.
 - **Token Bucket Actuator**: A continuous token bucket smoothly paces SSD reads using micro-sleeps, keeping GPU degradation below 5%.
 
