@@ -106,7 +106,26 @@ class FlashManager:
 
         try:
             from .safetensors_mmap import SafetensorsMmapCache
-            self.model.mmap_cache = SafetensorsMmapCache(path)
+            # `path` here is whatever was passed into mlx_lm.load() above --
+            # for a HuggingFace repo id (e.g. "mlx-community/some-model")
+            # rather than an existing local directory, that's the raw repo
+            # id string, NOT the resolved local snapshot directory where the
+            # .safetensors files actually live. `loader(str(path), ...)`
+            # above resolves this internally (mlx_lm.load's own model-path
+            # resolution), but SafetensorsMmapCache(path) was never given
+            # that resolution, so Path(path).glob("*.safetensors") silently
+            # matches nothing and builds an empty weight index. Any code
+            # that depends on that index (eviction, prefetch) then runs with
+            # no effect and no error. Resolve the same way mlx_lm.load()
+            # does before constructing the cache.
+            local_path = path
+            if not local_path.exists():
+                try:
+                    import mlx_lm.utils
+                    local_path = mlx_lm.utils.hf_repo_to_path(str(path))
+                except Exception:
+                    local_path = path
+            self.model.mmap_cache = SafetensorsMmapCache(local_path)
         except Exception as e:
             if self.config.debug:
                 print(f"[flash] Warning: Failed to initialize SafetensorsMmapCache: {e}")
