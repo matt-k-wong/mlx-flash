@@ -96,6 +96,94 @@ class PipelinedExecutor:
         )
         return x.squeeze(-2)
 
+    def _selective_switch_glu(self, x: mx.array, inds: mx.array, switch_glu_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
+        """
+        Mirrors SwitchGLU.__call__ (expand_dims -> up_proj/gate_proj ->
+        SwiGLU activation -> down_proj -> squeeze), the Qwen3-MoE-style
+        counterpart of _selective_switch_mlp (NemotronHMoE's SwitchMLP):
+        SwitchGLU has three quantized sub-linears (gate_proj/up_proj/
+        down_proj) instead of SwitchMLP's two (fc1/fc2), and a SwiGLU
+        activation taking both up and gate projections instead of a single
+        ReLU2. Otherwise this is the same fix for the same reason: computes
+        each sub-linear against a small per-call tensor containing only the
+        experts `inds` actually references, loaded via SelectiveExpertLoader,
+        instead of calling the module's own gate_proj/up_proj/down_proj
+        (which would force gather_qmm to materialize the FULL expert
+        tensor). Skips SwitchGLU's large-batch sort/unsort path since inputs
+        here are always small per-chunk calls. See _selective_switch_mlp's
+        docstring for why `pad_to` matters.
+        """
+        import numpy as np
+
+        loader = self._ensure_selective_loader()
+        prefix = loader.get_moe_prefix(layer_idx)
+
+        x = mx.expand_dims(x, (-2, -3))
+        indices = mx.stop_gradient(inds)
+        idx_np = np.array(indices).astype(np.int64)
+        unique_ids = sorted(set(idx_np.reshape(-1).tolist()))
+        if pad_to is not None and len(unique_ids) < pad_to:
+            filler = unique_ids[0] if unique_ids else 0
+            unique_ids = unique_ids + [filler] * (pad_to - len(unique_ids))
+        id_to_local = {}
+        for i, g in enumerate(unique_ids):
+            id_to_local.setdefault(g, i)
+        local_np = np.vectorize(id_to_local.get)(idx_np).astype(np.uint32)
+        local_indices = mx.array(local_np)
+
+        gate_proj, up_proj, down_proj = switch_glu_module.gate_proj, switch_glu_module.up_proj, switch_glu_module.down_proj
+        w_gate = loader.get_expert_rows(f"{prefix}.gate_proj.weight", unique_ids)
+        s_gate = loader.get_expert_rows(f"{prefix}.gate_proj.scales", unique_ids)
+        b_gate = loader.get_expert_rows(f"{prefix}.gate_proj.biases", unique_ids)
+        w_up = loader.get_expert_rows(f"{prefix}.up_proj.weight", unique_ids)
+        s_up = loader.get_expert_rows(f"{prefix}.up_proj.scales", unique_ids)
+        b_up = loader.get_expert_rows(f"{prefix}.up_proj.biases", unique_ids)
+        w_down = loader.get_expert_rows(f"{prefix}.down_proj.weight", unique_ids)
+        s_down = loader.get_expert_rows(f"{prefix}.down_proj.scales", unique_ids)
+        b_down = loader.get_expert_rows(f"{prefix}.down_proj.biases", unique_ids)
+
+        x_up = mx.gather_qmm(
+            x, w_up, s_up, b_up, rhs_indices=local_indices, transpose=True,
+            group_size=up_proj.group_size, bits=up_proj.bits, mode=up_proj.mode,
+            sorted_indices=False,
+        )
+        x_gate = mx.gather_qmm(
+            x, w_gate, s_gate, b_gate, rhs_indices=local_indices, transpose=True,
+            group_size=gate_proj.group_size, bits=gate_proj.bits, mode=gate_proj.mode,
+            sorted_indices=False,
+        )
+        x = switch_glu_module.activation(x_up, x_gate)
+        x = mx.gather_qmm(
+            x, w_down, s_down, b_down, rhs_indices=local_indices, transpose=True,
+            group_size=down_proj.group_size, bits=down_proj.bits, mode=down_proj.mode,
+            sorted_indices=False,
+        )
+        return x.squeeze(-2)
+
+    def _run_moe_selective_switchglu(self, h: mx.array, moe_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
+        """
+        Replicates Qwen3MoeSparseMoeBlock.__call__ (gate -> softmax -> top-k
+        -> switch_mlp -> combine with normalized top-k scores) exactly,
+        except switch_mlp (a SwitchGLU) is computed via
+        _selective_switch_glu instead of calling moe_module.switch_mlp
+        directly -- see _selective_switch_glu's docstring for why. Does not
+        handle moe_module.sharding_group (multi-device tensor-parallel MoE);
+        that is out of scope for this single-device weight-streaming fix.
+        """
+        gates = moe_module.gate(h)
+        gates = mx.softmax(gates, axis=-1, precise=True)
+
+        k = moe_module.top_k
+        inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+        inds = mx.stop_gradient(inds)
+        scores = mx.take_along_axis(gates, inds, axis=-1)
+        if getattr(moe_module, "norm_topk_prob", False):
+            scores = scores / mx.sum(scores, axis=-1, keepdims=True)
+
+        y = self._selective_switch_glu(h, inds, moe_module.switch_mlp, layer_idx, pad_to=pad_to)
+        y = (y * scores[..., None]).sum(axis=-2).astype(y.dtype)
+        return y
+
     def _run_moe_selective(self, h: mx.array, moe_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
         """
         Replicates NemotronHMoE.__call__ (gate -> optional latent proj ->
@@ -184,214 +272,74 @@ class PipelinedExecutor:
             mx.eval(x)
             mx.synchronize()
             prof.record_compute_interval(t_p2_0, time.perf_counter(), f"L{layer_idx}_p2_attn")
-            
         # ==========================================
-        # PHASE 3: MoE ROUTING & SPECULATIVE FETCH
+        # PHASE 3: MoE ROUTING & EXPERT COMPUTE
         # ==========================================
         t_p3_0 = time.perf_counter()
         if hasattr(layer, "post_attention_layernorm"): h = layer.post_attention_layernorm(x)
         elif hasattr(layer, "norm_f"): h = layer.norm_f(x)
         else: h = x
-            
-        self._wait_for_layer(layer_idx) # Wait for router
-        
-        mlp_module = getattr(layer, "mlp", getattr(layer, "mixer", None))
-        
-        if mlp_module is not None and hasattr(mlp_module, "gate"):
-            seq_len = h.shape[1] if len(h.shape) > 1 else 1
-            
-            # 1. GPU: Compute Router Logits
-            router = mlp_module.gate
-            if hasattr(router, "weight"):
-                logits = mx.matmul(h, router.weight.T)
-                if hasattr(router, "bias") and router.bias is not None:
-                    logits = logits + router.bias
-            else:
-                logits = router(h)
-                
-            mx.eval(logits)
-            mx.synchronize()
-            prof.record_compute_interval(t_p3_0, time.perf_counter(), f"L{layer_idx}_p3_router")
-            
-            top_k = getattr(mlp_module, "num_experts_per_tok", getattr(mlp_module.config, "num_experts_per_tok", 2))
-            
-            if seq_len == 1:
-                # ========================================================
-                # FAST PATH: Single Token Decode (Streaming)
-                # ========================================================
-                import numpy as np
-                np_logits = np.array(logits) 
-                flat_logits = np_logits.flatten()
-                
-                if len(flat_logits) > top_k:
-                    top_indices = np.argpartition(flat_logits, -top_k)[-top_k:]
-                    top_indices = top_indices[np.argsort(flat_logits[top_indices])[::-1]]
-                else:
-                    top_indices = np.arange(len(flat_logits))
-                    
-                active_experts = top_indices.tolist()
-                moe_prefetcher.update_history(layer_idx, active_experts)
-                
-                for exp_idx in active_experts:
-                     if moe_prefetcher.cache.get(layer_idx, exp_idx) is None:
-                         self._enqueue_tensor(layer_idx, f"experts.{exp_idx}")
-                         
-                self._wait_for_layer(layer_idx) 
-                
-                t_exp_0 = time.perf_counter()
-                mlp_out = mlp_module(h)
-                x = x + mlp_out
-                mx.eval(x)
-                mx.synchronize()
-                prof.record_compute_interval(t_exp_0, time.perf_counter(), f"L{layer_idx}_p3_experts_decode")
-                
-            else:
-                # ========================================================
-                # BATCHED PATH: Expert Pre-Sorting (Prefill Phase)
-                # ========================================================
-                # Compute routing softmax
-                scores = mx.softmax(logits, axis=-1)
-                
-                # Get top-k indices and values
-                if hasattr(mx, "topk"):
-                    top_scores, top_indices = mx.topk(scores, k=top_k, axis=-1)
-                else:
-                    top_indices = mx.argsort(scores, axis=-1)[..., -top_k:][..., ::-1]
-                    top_scores = mx.take_along_axis(scores, top_indices, axis=-1)
-                
-                # Normalize scores correctly across the top-k experts
-                denom = mx.sum(top_scores, axis=-1, keepdims=True)
-                top_scores = top_scores / denom
-                
-                # Flatten for expert dispatch
-                flat_indices = mx.reshape(top_indices, (-1,))
-                flat_scores = mx.reshape(top_scores, (-1,))
-                
-                final_mlp_out = mx.zeros_like(h)
-                
-                import numpy as np
-                unique_experts = np.unique(np.array(flat_indices)).tolist()
-                
-                # Dispatch prefetch for all needed experts
-                for exp_idx in unique_experts:
-                    if moe_prefetcher.cache.get(layer_idx, exp_idx) is None:
-                        self._enqueue_tensor(layer_idx, f"experts.{exp_idx}")
-                        
-                # Execute expert by expert
-                for exp_idx in unique_experts:
-                    self._wait_for_layer(layer_idx)
-                    
-                    t_expert_s = time.perf_counter()
-                    # 1. Find which tokens requested this expert
-                    token_mask = (flat_indices == exp_idx)
-                    full_indices = mx.arange(flat_indices.shape[0])
-                    active_indices = full_indices[token_mask]
-                    token_ids = active_indices // top_k
-                    
-                    if token_ids.shape[0] == 0:
-                        continue
-                        
-                    expert_weights = flat_scores[token_mask]
-                    expert_input = h[0, token_ids, :]
-                    
-                    expert_module = mlp_module.experts[exp_idx]
-                    expert_out = expert_module(expert_input)
-                    expert_out = expert_out * mx.expand_dims(expert_weights, axis=-1)
-                    
-                    final_mlp_out[0] = mx.scatter_add(final_mlp_out[0], token_ids, expert_out)
-                    mx.eval(final_mlp_out)
-                    mx.synchronize()
-                    prof.record_compute_interval(t_expert_s, time.perf_counter(), f"L{layer_idx}_exp{exp_idx}")
-                    
-                x = x + final_mlp_out
-            
-        mx.eval(x)
-        mx.synchronize()
-        return x
-    def execute_dense_layer(self, x: mx.array, layer: nn.Module, layer_idx: int, mask=None, cache=None) -> mx.array:
-        from benchmarks.profiler.profiler import StreamingProfiler
-        prof = StreamingProfiler()
-        
-        # ==========================================
-        # PHASE 1: PRE-ATTENTION PIPELINE
-        # ==========================================
-        # IO: Start fetching Attention weights
-        self._enqueue_tensor(layer_idx, "attention")
-        
-        # GPU: Input Norm (fast, requires no SSD weights)
-        t_p1_0 = time.perf_counter()
-        if hasattr(layer, "input_layernorm"):
-            h = layer.input_layernorm(x)
-        elif hasattr(layer, "norm"):
-            h = layer.norm(x)
-        else:
-            h = x
-        mx.synchronize()
-        prof.record_compute_interval(t_p1_0, time.perf_counter(), f"L{layer_idx}_p1_norm")
-            
-        # ==========================================
-        # PHASE 2: ATTENTION OVERLAP
-        # ==========================================
-        # Wait for Attention weights
-        self._wait_for_layer(layer_idx) 
-        
-        # IO: The moment attention begins computing, prefetch the MLP
-        self._enqueue_tensor(layer_idx, "mlp")
-        
-        # GPU: Attention computation
-        t_p2_0 = time.perf_counter()
-        attn_module = getattr(layer, "self_attn", getattr(layer, "attention", None))
-        
-        if attn_module is not None:
-            call_kwargs = {}
-            if mask is not None:
-                # Support both array masks and the 'causal' string hint
-                call_kwargs["mask"] = mask
-            if cache is not None: call_kwargs["cache"] = cache
-            
-            attn_out = attn_module(h, **call_kwargs)
-            attn_out = attn_out[0] if isinstance(attn_out, (list, tuple)) else attn_out
-            
-            x = x + attn_out
-            
-            # Force evaluation and memory clear before moving to MLP
-            mx.eval(x)
-            if cache is not None:
-                 if hasattr(cache, "state") and cache.state is not None:
-                     mx.eval(*[s for s in cache.state if s is not None])
-                 elif hasattr(cache, "keys") and cache.keys is not None:
-                     mx.eval(cache.keys, cache.values)
-            mx.synchronize()
-            prof.record_compute_interval(t_p2_0, time.perf_counter(), f"L{layer_idx}_p2_attn")
-            
-        # ==========================================
-        # PHASE 3: MLP EXECUTION
-        # ==========================================
-        # GPU: Post-attention norm
-        t_p3_0 = time.perf_counter()
-        if hasattr(layer, "post_attention_layernorm"):
-            h = layer.post_attention_layernorm(x)
-        elif hasattr(layer, "norm_f"): # Specific to some architectures
-             h = layer.norm_f(x)
-        else:
-            h = x
-            
-        # Wait for MLP weights (likely already loaded due to prefetch in Phase 2)
-        self._wait_for_layer(layer_idx)
-        
-        # GPU: MLP computation
-        mlp_module = getattr(layer, "mlp", getattr(layer, "mixer", None))
-        if mlp_module is not None:
-            mlp_out = mlp_module(h)
-            x = x + mlp_out
-            
-        # Final layer sync
-        mx.eval(x)
-        mx.synchronize()
-        prof.record_compute_interval(t_p3_0, time.perf_counter(), f"L{layer_idx}_p3_mlp")
-        
-        return x
 
+        self._wait_for_layer(layer_idx)
+
+        mlp_module = getattr(layer, "mlp", getattr(layer, "mixer", None))
+
+        if mlp_module is not None and hasattr(mlp_module, "gate"):
+            # mlp_module(h) (Qwen3MoeSparseMoeBlock.__call__ and friends) is a
+            # complete, correct, self-contained forward pass, but it runs its
+            # SwitchGLU/SwitchMLP experts via mx.gather_qmm against the
+            # module's own fc1/fc2 or gate_proj/up_proj/down_proj parameters
+            # directly -- and gather_qmm materializes the FULL
+            # (num_experts, ...) weight/scale/bias tensor the moment any
+            # gather touches it, regardless of how few of those experts the
+            # gather actually needs (issue #4: confirmed via an isolated
+            # repro gathering 2 of 128 experts still cost the full 359MB
+            # tensor instead of the ~5.6MB those 2 experts' fair share would
+            # be). Chunking the sequence (previously the only mitigation
+            # here) bounds the TOKEN count per call but not this -- each
+            # chunk still materializes every expert ANY of its tokens route
+            # to, which is most of the model's experts on a real prompt, and
+            # re-triggers the same Metal OOM this method's own prior patch
+            # notes documented crashing on repeatedly.
+            #
+            # _run_moe_selective_switchglu bypasses this by reading only the
+            # needed experts' rows directly from the safetensors file (via
+            # SelectiveExpertLoader), the same fix already applied to
+            # NemotronHMoE's switch_mlp (fc1/fc2) in execute_hybrid_block,
+            # generalized here for Qwen3MoeSparseMoeBlock-style modules whose
+            # switch_mlp is a SwitchGLU (three quantized sub-linears --
+            # gate_proj/up_proj/down_proj -- instead of SwitchMLP's two).
+            top_k = getattr(mlp_module, "top_k", getattr(mlp_module, "num_experts_per_tok", 2))
+            chunk_size = 4
+            seq_total = h.shape[1] if h.ndim > 1 else 1
+            # Pad every call's expert-subset tensor to the same fixed size
+            # (chunk_size * top_k, the worst-case distinct-expert count for
+            # any chunk up to chunk_size tokens) so gather_qmm's input shape
+            # never changes across calls -- without this, MLX recompiles a
+            # fresh kernel for nearly every call since the real number of
+            # distinct experts routed to varies per call (confirmed ~4x
+            # slower end-to-end than an isolated same-shape benchmark
+            # predicted, for the equivalent NemotronHMoE case).
+            pad_to = chunk_size * top_k if top_k else None
+            if seq_total <= chunk_size:
+                mlp_out = self._run_moe_selective_switchglu(h, mlp_module, layer_idx, pad_to=pad_to)
+            else:
+                chunks = []
+                for c0 in range(0, seq_total, chunk_size):
+                    chunk_out = self._run_moe_selective_switchglu(h[:, c0:c0 + chunk_size, :], mlp_module, layer_idx, pad_to=pad_to)
+                    mx.eval(chunk_out)
+                    chunks.append(chunk_out)
+                    mx.synchronize()
+                mlp_out = mx.concatenate(chunks, axis=1)
+            x = x + mlp_out
+            mx.eval(x)
+            mx.synchronize()
+            prof.record_compute_interval(t_p3_0, time.perf_counter(), f"L{layer_idx}_p3_experts")
+
+        mx.eval(x)
+        mx.synchronize()
+        self._maybe_evict(layer_idx, layer)
+        return x
     def execute_hybrid_block(self, x: mx.array, layer: nn.Module, layer_idx: int, mask=None, cache=None) -> mx.array:
         """
         Handles models whose decoder block has exactly one `mixer` submodule

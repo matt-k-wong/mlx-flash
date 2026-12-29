@@ -97,22 +97,28 @@ class SelectiveExpertLoader:
 
     def get_moe_prefix(self, layer_idx: int) -> str:
         """Finds the safetensors key prefix for this layer's switch_mlp
-        (e.g. 'backbone.layers.36.mixer.switch_mlp') by scanning the
-        tensor names this loader already indexed, rather than hardcoding a
-        model-specific naming scheme."""
+        (e.g. 'backbone.layers.36.mixer.switch_mlp', or
+        'model.layers.5.mlp.switch_mlp' for a Qwen3-MoE-style model) by
+        scanning the tensor names this loader already indexed for a
+        '.switch_mlp.' path segment, rather than hardcoding a
+        model-specific naming scheme or the names of the weights beneath it
+        (fc1/fc2 for NemotronHMoE's SwitchMLP vs gate_proj/up_proj/down_proj
+        for Qwen3MoeSparseMoeBlock's SwitchGLU)."""
         if self._moe_prefixes is None:
             self._moe_prefixes = {}
             layer_regex = re.compile(r"\b(?:layers|h|blocks)\.(\d+)\..*\.switch_mlp$")
-            suffix = ".fc1.weight"
+            marker = ".switch_mlp."
             for key in self._locations:
-                if key.endswith(suffix):
-                    prefix = key[: -len(suffix)]
-                    m = layer_regex.search(prefix)
-                    if m:
-                        self._moe_prefixes[int(m.group(1))] = prefix
+                idx = key.find(marker)
+                if idx == -1:
+                    continue
+                prefix = key[: idx + len(marker) - 1]
+                m = layer_regex.search(prefix)
+                if m:
+                    self._moe_prefixes[int(m.group(1))] = prefix
         prefix = self._moe_prefixes.get(layer_idx)
         if prefix is None:
-            raise RuntimeError(f"No switch_mlp.fc1.weight key found for layer {layer_idx}")
+            raise RuntimeError(f"No switch_mlp weight key found for layer {layer_idx}")
         return prefix
 
     def _get_mmap(self, file_path: str):
