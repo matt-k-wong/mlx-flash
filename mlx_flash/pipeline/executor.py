@@ -32,6 +32,46 @@ class PipelinedExecutor:
         self._selective_loader = SelectiveExpertLoader(model_path)
         return self._selective_loader
 
+    def _selective_qmm(self, x: mx.array, sub_linear: nn.Module, key_prefix: str, loader, unique_ids, local_indices) -> mx.array:
+        """
+        Runs one quantized expert sub-linear (fc1/fc2/gate_proj/up_proj/
+        down_proj) against only the rows in `unique_ids`, mirroring
+        QuantizedSwitchLinear.__call__ exactly: gather_qmm against
+        weight/scales/biases, plus the additive per-expert `bias` term when
+        the module has one -- bias=True is that class's own default, so
+        this isn't a rare case to skip, and _selective_switch_mlp/
+        _selective_switch_glu silently omitting it (as they did before this
+        fix) would compute wrong output on any model whose expert
+        sub-linears carry a bias, with no crash to reveal it.
+
+        Raises rather than silently computing wrong output if the module
+        uses global_scale quantization: SelectiveExpertLoader's index only
+        covers >=2D fused tensors (see its _build_index), so a 1D
+        per-expert global_scale tensor is never indexed and can't be
+        selectively loaded by this loader as written. No model using
+        global_scale=True quantization has been available to verify a real
+        fix against, so this fails loudly instead of guessing.
+        """
+        if getattr(sub_linear, "global_scale", None) is not None:
+            raise RuntimeError(
+                f"{key_prefix} uses global_scale quantization, which "
+                "selective expert loading doesn't support yet -- "
+                "SelectiveExpertLoader only indexes >=2D per-expert "
+                "tensors. Refusing to silently compute wrong output."
+            )
+        w = loader.get_expert_rows(f"{key_prefix}.weight", unique_ids)
+        s = loader.get_expert_rows(f"{key_prefix}.scales", unique_ids)
+        b = loader.get_expert_rows(f"{key_prefix}.biases", unique_ids) if sub_linear.biases is not None else None
+        x = mx.gather_qmm(
+            x, w, s, b, rhs_indices=local_indices, transpose=True,
+            group_size=sub_linear.group_size, bits=sub_linear.bits, mode=sub_linear.mode,
+            sorted_indices=False,
+        )
+        if hasattr(sub_linear, "bias"):
+            bias_rows = loader.get_expert_rows(f"{key_prefix}.bias", unique_ids)
+            x = x + mx.expand_dims(bias_rows[local_indices], -2)
+        return x
+
     def _selective_switch_mlp(self, x: mx.array, inds: mx.array, switch_mlp_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
         """
         Mirrors SwitchMLP.__call__ (expand_dims -> fc1 -> activation -> fc2
@@ -76,24 +116,9 @@ class PipelinedExecutor:
         local_indices = mx.array(local_np)
 
         fc1, fc2 = switch_mlp_module.fc1, switch_mlp_module.fc2
-        w1 = loader.get_expert_rows(f"{prefix}.fc1.weight", unique_ids)
-        s1 = loader.get_expert_rows(f"{prefix}.fc1.scales", unique_ids)
-        b1 = loader.get_expert_rows(f"{prefix}.fc1.biases", unique_ids)
-        w2 = loader.get_expert_rows(f"{prefix}.fc2.weight", unique_ids)
-        s2 = loader.get_expert_rows(f"{prefix}.fc2.scales", unique_ids)
-        b2 = loader.get_expert_rows(f"{prefix}.fc2.biases", unique_ids)
-
-        x = mx.gather_qmm(
-            x, w1, s1, b1, rhs_indices=local_indices, transpose=True,
-            group_size=fc1.group_size, bits=fc1.bits, mode=fc1.mode,
-            sorted_indices=False,
-        )
+        x = self._selective_qmm(x, fc1, f"{prefix}.fc1", loader, unique_ids, local_indices)
         x = switch_mlp_module.activation(x)
-        x = mx.gather_qmm(
-            x, w2, s2, b2, rhs_indices=local_indices, transpose=True,
-            group_size=fc2.group_size, bits=fc2.bits, mode=fc2.mode,
-            sorted_indices=False,
-        )
+        x = self._selective_qmm(x, fc2, f"{prefix}.fc2", loader, unique_ids, local_indices)
         return x.squeeze(-2)
 
     def _selective_switch_glu(self, x: mx.array, inds: mx.array, switch_glu_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
@@ -132,32 +157,10 @@ class PipelinedExecutor:
         local_indices = mx.array(local_np)
 
         gate_proj, up_proj, down_proj = switch_glu_module.gate_proj, switch_glu_module.up_proj, switch_glu_module.down_proj
-        w_gate = loader.get_expert_rows(f"{prefix}.gate_proj.weight", unique_ids)
-        s_gate = loader.get_expert_rows(f"{prefix}.gate_proj.scales", unique_ids)
-        b_gate = loader.get_expert_rows(f"{prefix}.gate_proj.biases", unique_ids)
-        w_up = loader.get_expert_rows(f"{prefix}.up_proj.weight", unique_ids)
-        s_up = loader.get_expert_rows(f"{prefix}.up_proj.scales", unique_ids)
-        b_up = loader.get_expert_rows(f"{prefix}.up_proj.biases", unique_ids)
-        w_down = loader.get_expert_rows(f"{prefix}.down_proj.weight", unique_ids)
-        s_down = loader.get_expert_rows(f"{prefix}.down_proj.scales", unique_ids)
-        b_down = loader.get_expert_rows(f"{prefix}.down_proj.biases", unique_ids)
-
-        x_up = mx.gather_qmm(
-            x, w_up, s_up, b_up, rhs_indices=local_indices, transpose=True,
-            group_size=up_proj.group_size, bits=up_proj.bits, mode=up_proj.mode,
-            sorted_indices=False,
-        )
-        x_gate = mx.gather_qmm(
-            x, w_gate, s_gate, b_gate, rhs_indices=local_indices, transpose=True,
-            group_size=gate_proj.group_size, bits=gate_proj.bits, mode=gate_proj.mode,
-            sorted_indices=False,
-        )
+        x_up = self._selective_qmm(x, up_proj, f"{prefix}.up_proj", loader, unique_ids, local_indices)
+        x_gate = self._selective_qmm(x, gate_proj, f"{prefix}.gate_proj", loader, unique_ids, local_indices)
         x = switch_glu_module.activation(x_up, x_gate)
-        x = mx.gather_qmm(
-            x, w_down, s_down, b_down, rhs_indices=local_indices, transpose=True,
-            group_size=down_proj.group_size, bits=down_proj.bits, mode=down_proj.mode,
-            sorted_indices=False,
-        )
+        x = self._selective_qmm(x, down_proj, f"{prefix}.down_proj", loader, unique_ids, local_indices)
         return x.squeeze(-2)
 
     def _run_moe_selective_switchglu(self, h: mx.array, moe_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
