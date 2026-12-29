@@ -421,12 +421,18 @@ class PipelinedExecutor:
 
         block_type = getattr(layer, "block_type", None)
         if block_type in ("M", "*"):
-            call_kwargs = {}
-            if mask is not None:
-                call_kwargs["mask"] = mask
-            if cache is not None:
-                call_kwargs["cache"] = cache
-            mixer_out = layer.mixer(h, **call_kwargs)
+            # NemotronHMamba2Mixer.__call__'s `mask` parameter has no
+            # default (unlike NemotronHAttention's), and the real backbone
+            # (NemotronHModel.__call__) always calls layer(x, mask=mask,
+            # cache=c) unconditionally -- `mask` legitimately evaluates to
+            # None itself (create_ssm_mask returns None whenever the cache
+            # object passed in has no real state yet, e.g. every fresh
+            # request's first prefill call), but the PARAMETER must still
+            # be bound. Conditionally omitting it when its value is None
+            # (the previous behavior here) crashes with "missing 1 required
+            # positional argument: 'mask'" on exactly that call. Always pass
+            # both kwargs to match the real call exactly.
+            mixer_out = layer.mixer(h, mask=mask, cache=cache)
         elif block_type == "E":
             # NemotronHMoE.__call__ is self-contained (its own gate + switch_mlp
             # dispatch, takes only x). _run_moe_selective replicates that
