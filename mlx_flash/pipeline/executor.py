@@ -12,7 +12,116 @@ class PipelinedExecutor:
     """
     def __init__(self, mmap_cache):
         self.mmap_cache = mmap_cache
-        
+        # Issue #4: mx.gather_qmm materializes the FULL (num_experts, ...)
+        # weight tensor on any gather, regardless of how few experts the
+        # gather actually needs. _selective_loader reads just the needed
+        # experts' rows directly from the safetensors file, bypassing the
+        # full lazy tensor entirely. See _run_moe_selective below.
+        self._selective_loader = None
+
+    def _ensure_selective_loader(self):
+        if self._selective_loader is not None:
+            return self._selective_loader
+        from ..moe.selective_expert_loader import SelectiveExpertLoader
+        model_path = getattr(self.mmap_cache, "model_path", None) if self.mmap_cache else None
+        if not model_path:
+            raise RuntimeError(
+                "SelectiveExpertLoader requires mmap_cache.model_path to be set "
+                "(see the path-resolution fix in manager.py)"
+            )
+        self._selective_loader = SelectiveExpertLoader(model_path)
+        return self._selective_loader
+
+    def _selective_switch_mlp(self, x: mx.array, inds: mx.array, switch_mlp_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
+        """
+        Mirrors SwitchMLP.__call__ (expand_dims -> fc1 -> activation -> fc2
+        -> squeeze), but fc1/fc2 are computed against a small per-call
+        tensor containing only the experts `inds` actually references for
+        this chunk, loaded via SelectiveExpertLoader, instead of the
+        module's own fc1.weight/fc2.weight (which would force gather_qmm to
+        materialize the full expert tensor). Skips SwitchMLP's large-batch
+        sort/unsort path since inputs here are always small per-chunk calls.
+
+        `pad_to`, when given, pads the unique-expert set up to a fixed size
+        with repeated (unused) ids before loading/gathering. Without this,
+        the number of distinct experts routed to varies almost every call
+        (different tokens route differently), so gather_qmm sees a
+        different input shape nearly every time and MLX has to recompile a
+        fresh kernel for each one instead of reusing a cached compiled
+        kernel -- confirmed via profiling: this alone made real generation
+        many times slower than an isolated same-shape benchmark suggested,
+        with host memory climbing from the growing compiled-kernel cache
+        (not reflected in mx.get_active_memory(), which is Metal-buffer-only
+        and stayed flat throughout). Padding keeps gather_qmm's input shape
+        constant across calls so the kernel is compiled once and reused.
+        The padding ids are never referenced by local_indices (only real
+        routed experts are), so their garbage content never affects output.
+        """
+        import numpy as np
+
+        loader = self._ensure_selective_loader()
+        prefix = loader.get_moe_prefix(layer_idx)
+
+        x = mx.expand_dims(x, (-2, -3))
+        indices = mx.stop_gradient(inds)
+        idx_np = np.array(indices).astype(np.int64)
+        unique_ids = sorted(set(idx_np.reshape(-1).tolist()))
+        if pad_to is not None and len(unique_ids) < pad_to:
+            filler = unique_ids[0] if unique_ids else 0
+            unique_ids = unique_ids + [filler] * (pad_to - len(unique_ids))
+        id_to_local = {}
+        for i, g in enumerate(unique_ids):
+            id_to_local.setdefault(g, i)
+        local_np = np.vectorize(id_to_local.get)(idx_np).astype(np.uint32)
+        local_indices = mx.array(local_np)
+
+        fc1, fc2 = switch_mlp_module.fc1, switch_mlp_module.fc2
+        w1 = loader.get_expert_rows(f"{prefix}.fc1.weight", unique_ids)
+        s1 = loader.get_expert_rows(f"{prefix}.fc1.scales", unique_ids)
+        b1 = loader.get_expert_rows(f"{prefix}.fc1.biases", unique_ids)
+        w2 = loader.get_expert_rows(f"{prefix}.fc2.weight", unique_ids)
+        s2 = loader.get_expert_rows(f"{prefix}.fc2.scales", unique_ids)
+        b2 = loader.get_expert_rows(f"{prefix}.fc2.biases", unique_ids)
+
+        x = mx.gather_qmm(
+            x, w1, s1, b1, rhs_indices=local_indices, transpose=True,
+            group_size=fc1.group_size, bits=fc1.bits, mode=fc1.mode,
+            sorted_indices=False,
+        )
+        x = switch_mlp_module.activation(x)
+        x = mx.gather_qmm(
+            x, w2, s2, b2, rhs_indices=local_indices, transpose=True,
+            group_size=fc2.group_size, bits=fc2.bits, mode=fc2.mode,
+            sorted_indices=False,
+        )
+        return x.squeeze(-2)
+
+    def _run_moe_selective(self, h: mx.array, moe_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
+        """
+        Replicates NemotronHMoE.__call__ (gate -> optional latent proj ->
+        switch_mlp -> combine with gate scores -> optional latent unproj ->
+        add shared experts) exactly, except switch_mlp is computed via
+        _selective_switch_mlp instead of calling moe_module.switch_mlp
+        directly -- see _selective_switch_mlp's docstring for why.
+        """
+        residuals = h
+        inds, scores = moe_module.gate(h)
+
+        x = h
+        if getattr(moe_module, "moe_latent_size", None) is not None:
+            x = moe_module.fc1_latent_proj(x)
+
+        y = self._selective_switch_mlp(x, inds, moe_module.switch_mlp, layer_idx, pad_to=pad_to)
+        y = (y * scores[..., None]).sum(axis=-2).astype(y.dtype)
+
+        if getattr(moe_module, "moe_latent_size", None) is not None:
+            y = moe_module.fc2_latent_proj(y)
+
+        if getattr(moe_module, "shared_experts", None) is not None:
+            y = y + moe_module.shared_experts(residuals)
+
+        return y
+
     def _enqueue_tensor(self, layer_idx: int, tensor_name_hint: str):
         """Asks the background worker to load specific tensors based on name hints."""
         if not self.mmap_cache or getattr(self, 'disable_prefetch', False):
@@ -318,6 +427,31 @@ class PipelinedExecutor:
             if cache is not None:
                 call_kwargs["cache"] = cache
             mixer_out = layer.mixer(h, **call_kwargs)
+        elif block_type == "E":
+            # NemotronHMoE.__call__ is self-contained (its own gate + switch_mlp
+            # dispatch, takes only x). _run_moe_selective replicates that
+            # __call__ but computes switch_mlp against only the experts this
+            # chunk's tokens actually route to (via SelectiveExpertLoader),
+            # instead of calling layer.mixer directly -- which would force
+            # mx.gather_qmm to materialize the FULL expert tensor regardless
+            # of how few experts a chunk needs (issue #4). Chunking bounds
+            # the token count per call; padding (see _selective_switch_mlp)
+            # bounds the expert count per call to a fixed size so gather_qmm
+            # doesn't need a fresh compiled kernel for almost every call.
+            chunk_size = 4
+            seq_total = h.shape[1] if h.ndim > 1 else 1
+            top_k = getattr(layer.mixer.gate, "top_k", None)
+            pad_to = chunk_size * top_k if top_k else None
+            if seq_total <= chunk_size:
+                mixer_out = self._run_moe_selective(h, layer.mixer, layer_idx, pad_to=pad_to)
+            else:
+                chunks = []
+                for c0 in range(0, seq_total, chunk_size):
+                    chunk_out = self._run_moe_selective(h[:, c0:c0 + chunk_size, :], layer.mixer, layer_idx, pad_to=pad_to)
+                    mx.eval(chunk_out)
+                    chunks.append(chunk_out)
+                    mx.synchronize()
+                mixer_out = mx.concatenate(chunks, axis=1)
         else:
             mixer_out = layer.mixer(h)
 
