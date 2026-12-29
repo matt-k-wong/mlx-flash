@@ -170,10 +170,11 @@ class PipelinedExecutor:
         handle moe_module.sharding_group (multi-device tensor-parallel MoE);
         that is out of scope for this single-device weight-streaming fix.
         """
-        gates = moe_module.gate(h)
+        gate = getattr(moe_module, "gate", getattr(moe_module, "router", None))
+        gates = gate(h)
         gates = mx.softmax(gates, axis=-1, precise=True)
 
-        k = moe_module.top_k
+        k = getattr(moe_module, "top_k", getattr(moe_module, "num_experts_per_tok", 2))
         inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
         inds = mx.stop_gradient(inds)
         scores = mx.take_along_axis(gates, inds, axis=-1)
@@ -193,7 +194,8 @@ class PipelinedExecutor:
         directly -- see _selective_switch_mlp's docstring for why.
         """
         residuals = h
-        inds, scores = moe_module.gate(h)
+        gate = getattr(moe_module, "gate", getattr(moe_module, "router", None))
+        inds, scores = gate(h)
 
         x = h
         if getattr(moe_module, "moe_latent_size", None) is not None:
@@ -284,7 +286,7 @@ class PipelinedExecutor:
 
         mlp_module = getattr(layer, "mlp", getattr(layer, "mixer", None))
 
-        if mlp_module is not None and hasattr(mlp_module, "gate"):
+        if mlp_module is not None and (hasattr(mlp_module, "gate") or hasattr(mlp_module, "router")):
             # mlp_module(h) (Qwen3MoeSparseMoeBlock.__call__ and friends) is a
             # complete, correct, self-contained forward pass, but it runs its
             # SwitchGLU/SwitchMLP experts via mx.gather_qmm against the
@@ -340,6 +342,167 @@ class PipelinedExecutor:
         mx.synchronize()
         self._maybe_evict(layer_idx, layer)
         return x
+    def execute_dense_layer(self, x: mx.array, layer: nn.Module, layer_idx: int, mask=None, cache=None) -> mx.array:
+        from benchmarks.profiler.profiler import StreamingProfiler
+        prof = StreamingProfiler()
+        
+        # ==========================================
+        # PHASE 1: PRE-ATTENTION PIPELINE
+        # ==========================================
+        # IO: Start fetching Attention weights
+        self._enqueue_tensor(layer_idx, "attention")
+        
+        # GPU: Input Norm (fast, requires no SSD weights)
+        t_p1_0 = time.perf_counter()
+        if hasattr(layer, "input_layernorm"):
+            h = layer.input_layernorm(x)
+        elif hasattr(layer, "norm"):
+            h = layer.norm(x)
+        else:
+            h = x
+        mx.synchronize()
+        prof.record_compute_interval(t_p1_0, time.perf_counter(), f"L{layer_idx}_p1_norm")
+            
+        # ==========================================
+        # PHASE 2: ATTENTION OVERLAP
+        # ==========================================
+        # Wait for Attention weights
+        self._wait_for_layer(layer_idx) 
+        
+        # IO: The moment attention begins computing, prefetch the MLP
+        self._enqueue_tensor(layer_idx, "mlp")
+        
+        # GPU: Attention computation
+        t_p2_0 = time.perf_counter()
+        attn_module = getattr(layer, "self_attn", getattr(layer, "attention", None))
+        
+        if attn_module is not None:
+            call_kwargs = {}
+            if mask is not None:
+                # Support both array masks and the 'causal' string hint
+                call_kwargs["mask"] = mask
+            if cache is not None: call_kwargs["cache"] = cache
+            
+            attn_out = attn_module(h, **call_kwargs)
+            attn_out = attn_out[0] if isinstance(attn_out, (list, tuple)) else attn_out
+            
+            x = x + attn_out
+            
+            # Force evaluation and memory clear before moving to MLP
+            mx.eval(x)
+            if cache is not None:
+                 if hasattr(cache, "state") and cache.state is not None:
+                     mx.eval(*[s for s in cache.state if s is not None])
+                 elif hasattr(cache, "keys") and cache.keys is not None:
+                     mx.eval(cache.keys, cache.values)
+            mx.synchronize()
+            prof.record_compute_interval(t_p2_0, time.perf_counter(), f"L{layer_idx}_p2_attn")
+            
+        # ==========================================
+        # PHASE 3: MLP EXECUTION
+        # ==========================================
+        # GPU: Post-attention norm
+        t_p3_0 = time.perf_counter()
+        if hasattr(layer, "post_attention_layernorm"):
+            h = layer.post_attention_layernorm(x)
+        elif hasattr(layer, "norm_f"): # Specific to some architectures
+             h = layer.norm_f(x)
+        else:
+            h = x
+            
+        # Wait for MLP weights (likely already loaded due to prefetch in Phase 2)
+        self._wait_for_layer(layer_idx)
+        
+        # GPU: MLP computation
+        mlp_module = getattr(layer, "mlp", getattr(layer, "mixer", None))
+        if mlp_module is not None:
+            if hasattr(mlp_module, "switch_mlp"):
+                # Defensive: see _run_moe_selective_generic's docstring --
+                # this should never trigger for a model PipeliningHook's own
+                # MoE detection already catches (Qwen3-MoE, Nemotron-H), but
+                # if it doesn't, mlp_module(h) here would hit issue #4's
+                # gather_qmm full-materialization OOM a third way.
+                top_k = getattr(mlp_module, "top_k", getattr(mlp_module, "num_experts_per_tok", 2))
+                chunk_size = 4
+                seq_total = h.shape[1] if h.ndim > 1 else 1
+                pad_to = chunk_size * top_k if top_k else None
+                if seq_total <= chunk_size:
+                    mlp_out = self._run_moe_selective_generic(h, mlp_module, layer_idx, pad_to=pad_to)
+                else:
+                    chunks = []
+                    for c0 in range(0, seq_total, chunk_size):
+                        chunk_out = self._run_moe_selective_generic(h[:, c0:c0 + chunk_size, :], mlp_module, layer_idx, pad_to=pad_to)
+                        mx.eval(chunk_out)
+                        chunks.append(chunk_out)
+                        mx.synchronize()
+                    mlp_out = mx.concatenate(chunks, axis=1)
+            else:
+                mlp_out = mlp_module(h)
+            x = x + mlp_out
+            
+        # Final layer sync
+        mx.eval(x)
+        mx.synchronize()
+        prof.record_compute_interval(t_p3_0, time.perf_counter(), f"L{layer_idx}_p3_mlp")
+        
+        return x
+
+
+
+    def _run_moe_selective_generic(self, h: mx.array, moe_module: nn.Module, layer_idx: int, pad_to: int = None) -> mx.array:
+        """
+        Defensive fallback for a MoE-shaped module (has a `switch_mlp`
+        sub-module) reached through execute_dense_layer rather than
+        execute_moe_layer or execute_hybrid_block -- only possible if
+        PipeliningHook's own MoE detection (hasattr(mlp, "gate") or
+        hasattr(mlp, "router"), in hooks.py) doesn't recognize this
+        architecture's routing attribute and routes it to the dense
+        strategy instead. No model has been found that actually exercises
+        this path; it exists so an unrecognized MoE architecture degrades to
+        a (slower, chunked) selective path instead of calling
+        moe_module.switch_mlp's fused matmul directly and silently
+        inheriting the gather_qmm full-tensor-materialization OOM (issue #4)
+        a third way.
+
+        Assumes the standard softmax -> top-k -> normalize -> weighted-sum
+        combine pattern (Qwen3MoeSparseMoeBlock's shape). A model with
+        genuinely different combine semantics (e.g. NemotronHMoE's
+        latent-projection/shared-experts wrapping) needs its own dedicated
+        path, as both already-identified architectures now have
+        (_run_moe_selective_switchglu, _run_moe_selective) -- this is
+        intentionally not a catch-all for arbitrary MoE semantics, only for
+        the common routing shape, so a model whose combine logic differs
+        will raise rather than silently compute the wrong thing.
+        """
+        gate = getattr(moe_module, "gate", getattr(moe_module, "router", None))
+        if gate is None:
+            raise RuntimeError(
+                f"MoE module {type(moe_module).__name__!r} has a switch_mlp "
+                "but no gate/router attribute -- cannot compute routing."
+            )
+        logits = gate(h)
+        gates = mx.softmax(logits, axis=-1, precise=True)
+        top_k = getattr(moe_module, "top_k", getattr(moe_module, "num_experts_per_tok", 2))
+        inds = mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:]
+        inds = mx.stop_gradient(inds)
+        scores = mx.take_along_axis(gates, inds, axis=-1)
+        if getattr(moe_module, "norm_topk_prob", True):
+            scores = scores / mx.sum(scores, axis=-1, keepdims=True)
+
+        switch_mlp = moe_module.switch_mlp
+        if hasattr(switch_mlp, "fc1") and hasattr(switch_mlp, "fc2"):
+            y = self._selective_switch_mlp(h, inds, switch_mlp, layer_idx, pad_to=pad_to)
+        elif hasattr(switch_mlp, "gate_proj") and hasattr(switch_mlp, "up_proj") and hasattr(switch_mlp, "down_proj"):
+            y = self._selective_switch_glu(h, inds, switch_mlp, layer_idx, pad_to=pad_to)
+        else:
+            raise RuntimeError(
+                f"Unrecognized switch_mlp shape on {type(moe_module).__name__!r}: "
+                f"{type(switch_mlp).__name__!r} has neither fc1/fc2 nor "
+                "gate_proj/up_proj/down_proj."
+            )
+        y = (y * scores[..., None]).sum(axis=-2).astype(y.dtype)
+        return y
+
     def execute_hybrid_block(self, x: mx.array, layer: nn.Module, layer_idx: int, mask=None, cache=None) -> mx.array:
         """
         Handles models whose decoder block has exactly one `mixer` submodule
