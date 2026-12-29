@@ -55,6 +55,23 @@ class PipelinedDenseStrategy(LayerStrategy):
             cache=ctx.cache_entry if ctx.has_cache else None
         )
 
+class PipelinedHybridStrategy(LayerStrategy):
+    """
+    Wraps PipelinedExecutor.execute_hybrid_block, for decoder blocks that
+    expose a single `mixer` submodule picked per-layer via `block_type`
+    (Nemotron-H-style hybrid Mamba2/Attention/MLP/MoE models) instead of a
+    separate attention + MLP pair.
+    """
+    def __init__(self, pipelined_executor):
+        self.executor = pipelined_executor
+
+    def execute(self, ctx: ExecutionContext, layer: nn.Module) -> mx.array:
+        return self.executor.execute_hybrid_block(
+            ctx.x, layer, ctx.layer_idx,
+            mask=ctx.mask if ctx.has_mask else None,
+            cache=ctx.cache_entry if ctx.has_cache else None
+        )
+
 class PipelinedMoEStrategy(LayerStrategy):
     """
     Wraps the PipelinedExecutor specifically for speculative MoE routing.

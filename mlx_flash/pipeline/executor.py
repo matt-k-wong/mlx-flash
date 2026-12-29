@@ -282,3 +282,54 @@ class PipelinedExecutor:
         prof.record_compute_interval(t_p3_0, time.perf_counter(), f"L{layer_idx}_p3_mlp")
         
         return x
+
+    def execute_hybrid_block(self, x: mx.array, layer: nn.Module, layer_idx: int, mask=None, cache=None) -> mx.array:
+        """
+        Handles models whose decoder block has exactly one `mixer` submodule
+        instead of a separate attention + MLP pair -- e.g. Nemotron-H, where
+        each block picks its mixer type (Mamba2, Attention, plain MLP, or
+        MoE) per-layer via a `block_type` attribute, and the block's own
+        __call__ already knows the right call signature for each:
+
+            hidden_states = self.norm(x)
+            if block_type in ("M", "*"):
+                hidden_states = self.mixer(hidden_states, mask=mask, cache=cache)
+            else:
+                hidden_states = self.mixer(hidden_states)
+            return x + hidden_states
+
+        execute_dense_layer's `getattr(layer, "mlp", getattr(layer, "mixer",
+        None))` fallback does not know about this shape: for a Mamba2 ("M")
+        or Attention ("*") block it ends up grabbing the SAME mixer that
+        should have been called with mask/cache in the earlier attention
+        phase, and calls it a second time with neither -- which crashes for
+        Mamba2 (NemotronHMamba2Mixer.__call__ requires `mask`) and silently
+        double-computes the mixer for Attention blocks. Any layer exposing a
+        `block_type` attribute should be routed here instead.
+        """
+        h = layer.norm(x) if hasattr(layer, "norm") else x
+        self._wait_for_layer(layer_idx)
+
+        block_type = getattr(layer, "block_type", None)
+        if block_type in ("M", "*"):
+            call_kwargs = {}
+            if mask is not None:
+                call_kwargs["mask"] = mask
+            if cache is not None:
+                call_kwargs["cache"] = cache
+            mixer_out = layer.mixer(h, **call_kwargs)
+        else:
+            mixer_out = layer.mixer(h)
+
+        mixer_out = mixer_out[0] if isinstance(mixer_out, (list, tuple)) else mixer_out
+        x = x + mixer_out
+
+        mx.eval(x)
+        if cache is not None:
+            if hasattr(cache, "state") and cache.state is not None:
+                mx.eval(*[s for s in cache.state if s is not None])
+            elif hasattr(cache, "keys") and cache.keys is not None:
+                mx.eval(cache.keys, cache.values)
+        mx.synchronize()
+
+        return x
