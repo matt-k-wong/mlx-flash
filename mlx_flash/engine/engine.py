@@ -25,9 +25,29 @@ class StreamingProxy(nn.Module):
 
     def __call__(self, x: mx.array, *args, **kwargs) -> mx.array:
         # Create a transient execution context for hooks
-        # Llama passes mask as second positional arg
-        mask = args[0] if len(args) > 0 else kwargs.get("mask")
-        cache_entry = args[1] if len(args) > 1 else kwargs.get("cache")
+        #
+        # mask/cache aren't always the 1st/2nd extra positional args --
+        # Llama/Nemotron-H/Qwen3-MoE's layer __call__ is (x, mask, cache),
+        # but e.g. Ministral3/Devstral's TransformerBlock.__call__ is (x,
+        # attn_scale, mask, cache), inserting attn_scale before mask. The
+        # old fixed-position guess took attn_scale as mask and the real
+        # mask as cache, silently dropping the real cache object entirely
+        # (confirmed crash: cache.offset raised on the mask value, which is
+        # a plain string/array with no such attribute). Bind by the wrapped
+        # layer's own parameter NAMES instead, so this works regardless of
+        # what else that signature puts between x and mask/cache.
+        try:
+            import inspect
+            sig = inspect.signature(self.layer.__call__)
+            bound = sig.bind_partial(x, *args, **kwargs)
+            mask = bound.arguments.get("mask", kwargs.get("mask"))
+            cache_entry = bound.arguments.get("cache", kwargs.get("cache"))
+        except (TypeError, ValueError):
+            # Signature couldn't be bound (unexpected for a real nn.Module
+            # layer) -- fall back to the old positional guess rather than
+            # crash outright.
+            mask = args[0] if len(args) > 0 else kwargs.get("mask")
+            cache_entry = args[1] if len(args) > 1 else kwargs.get("cache")
 
         ctx = ExecutionContext(self.engine, x, mask, cache_entry)
         ctx.layer_idx = self.layer_idx
