@@ -121,8 +121,18 @@ class FlashManager:
             local_path = path
             if not local_path.exists():
                 try:
-                    import mlx_lm.utils
-                    local_path = mlx_lm.utils.hf_repo_to_path(str(path))
+                    # NOT `import mlx_lm.utils` -- that binds the name
+                    # `mlx_lm` in this function's local scope (that's how
+                    # `import a.b` works), which makes Python treat `mlx_lm`
+                    # as local for the WHOLE function due to its static
+                    # scoping rules -- including the `mlx_lm.load` reference
+                    # earlier in this same method, well before this branch
+                    # even runs. That raised UnboundLocalError on every
+                    # call, not just when this branch's path resolution was
+                    # needed. Importing the submodule under its own alias
+                    # avoids rebinding `mlx_lm` at all.
+                    from mlx_lm import utils as _mlx_lm_utils
+                    local_path = _mlx_lm_utils.hf_repo_to_path(str(path))
                 except Exception:
                     local_path = path
             self.model.mmap_cache = SafetensorsMmapCache(local_path)

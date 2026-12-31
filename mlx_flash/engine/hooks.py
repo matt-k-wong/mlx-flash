@@ -152,7 +152,7 @@ class PipeliningHook(InferenceHook):
             if mmap_cache is None and hasattr(ctx.engine.model, 'manager'):
                  mmap_cache = getattr(ctx.engine.model.manager.model, 'mmap_cache', None)
             
-            self._executor = PipelinedExecutor(mmap_cache)
+            self._executor = PipelinedExecutor(mmap_cache, self.config)
             
             # Setup MoE Prefetcher if needed
             from ..moe.manager import MoEPrefetcher, ExpertCache

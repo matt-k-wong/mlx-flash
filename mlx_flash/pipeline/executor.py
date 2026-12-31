@@ -10,14 +10,140 @@ class PipelinedExecutor:
     This replaces the monolithic `layer.forward(x)` with a state machine that
     understands the sub-tensors (wqkv, wo, w_gate_up, w_down).
     """
-    def __init__(self, mmap_cache):
+    def __init__(self, mmap_cache, config=None):
         self.mmap_cache = mmap_cache
+        self.config = config
+        # Budget-based eviction state: tracks which decoder layers currently
+        # hold materialized (non-lazy) weights, so _maybe_evict (below) can
+        # re-lazify the oldest ones once active Metal memory exceeds
+        # config.ram_budget_gb. Separate from, and new relative to, the
+        # library's own FlashLLM/generation.py eviction attempt -- that one
+        # produces wrong output even with eviction disabled (see issue
+        # tracker), so this re-applies the same "re-lazify weights from a
+        # cached lazy handle" idea inside the execute_*_layer methods below
+        # instead, which is the path FlashEngine/StreamingProxy actually use.
+        self._materialized_layers = []
+        self._all_layers = {}
+        self._layer_weight_index = None
+        self._weight_handles = None
         # Issue #4: mx.gather_qmm materializes the FULL (num_experts, ...)
         # weight tensor on any gather, regardless of how few experts the
         # gather actually needs. _selective_loader reads just the needed
         # experts' rows directly from the safetensors file, bypassing the
         # full lazy tensor entirely. See _run_moe_selective below.
         self._selective_loader = None
+
+    def _ensure_weight_index(self):
+        """Build a layer_idx -> [safetensors keys] index and a cache of lazy
+        (0-byte, mmap-backed) weight handles, once, from the model's own
+        safetensors files. Used by _evict_layer to re-lazify a layer's
+        weights without re-opening/re-scanning the files on every eviction."""
+        if self._layer_weight_index is not None:
+            return
+        self._layer_weight_index = {}
+        self._weight_handles = {}
+        model_path = getattr(self.mmap_cache, "model_path", None) if self.mmap_cache else None
+        if not model_path:
+            return
+        import json
+        import re
+        import struct
+        from pathlib import Path
+        layer_regex = re.compile(r'\b(?:layers|h|blocks)\.(\d+)\.')
+        for sf in sorted(Path(model_path).glob("*.safetensors")):
+            try:
+                with open(sf, "rb") as f:
+                    header_len = struct.unpack('<Q', f.read(8))[0]
+                    header = json.loads(f.read(header_len).decode('utf-8'))
+                keys_in_file = [k for k in header if k != "__metadata__"]
+                if not keys_in_file:
+                    continue
+                self._weight_handles.update(mx.load(str(sf)))
+                for key in keys_in_file:
+                    m = layer_regex.search(key)
+                    if m:
+                        self._layer_weight_index.setdefault(int(m.group(1)), []).append(key)
+            except Exception:
+                continue
+
+    def _evict_layer(self, layer_idx: int, layer_module: nn.Module):
+        """Replace layer_module's weights with fresh, unevaluated arrays that
+        point at the same lazy (mmap-backed) handle. This drops the only
+        Python/MLX reference to the currently-materialized values so they can
+        be garbage collected, while the next access re-reads identical bytes
+        from the same underlying file -- numerically a no-op, memory-wise a
+        release."""
+        self._ensure_weight_index()
+        keys = self._layer_weight_index.get(layer_idx)
+        if not keys:
+            return
+        import re
+        local_regex = re.compile(rf".*?\b(?:layers|h|blocks)\.{layer_idx}\.(.*)")
+        fresh = []
+        for key in keys:
+            handle = self._weight_handles.get(key)
+            if handle is None:
+                continue
+            m = local_regex.match(key)
+            if not m:
+                continue
+            local_key = m.group(1)
+            # A multimodal checkpoint can have a SEPARATE "layers.N." tree
+            # (e.g. a vision tower) whose keys collide on the same integer
+            # index as this LM decoder layer -- _layer_weight_index is built
+            # from a global regex match with no awareness of which
+            # top-level module a key belongs to. Only accept a key whose
+            # top-level attribute actually exists on THIS layer_module, so
+            # an unrelated tree's weights are never attempted here.
+            top_attr = local_key.split(".", 1)[0]
+            if not hasattr(layer_module, top_attr):
+                continue
+            fresh.append((local_key, mx.array(handle)))
+        if fresh:
+            layer_module.load_weights(fresh, strict=False)
+
+    def _maybe_evict(self, layer_idx: int, layer_module: nn.Module):
+        """Called after a layer's forward pass completes. Tracks which
+        layers are currently materialized and, once active Metal memory
+        exceeds config.ram_budget_gb, re-lazifies the oldest ones until back
+        under budget. Never evicts the layer that just ran, to avoid
+        immediately reloading it on the very next call."""
+        if self.config is None or not getattr(self.config, "pipelined_execution", False):
+            return
+        ram_budget_gb = getattr(self.config, "ram_budget_gb", None)
+        if not ram_budget_gb:
+            return
+        self._all_layers[layer_idx] = layer_module
+        if layer_idx in self._materialized_layers:
+            self._materialized_layers.remove(layer_idx)
+        self._materialized_layers.append(layer_idx)
+
+        budget_bytes = int(ram_budget_gb * 1024 ** 3)
+        try:
+            mem_active = mx.get_active_memory()
+        except AttributeError:
+            mem_active = mx.metal.get_active_memory()
+
+        debug = getattr(self.config, "debug", False)
+        if debug:
+            import sys as _sys
+            print(f"[flash-evict] L{layer_idx}: materialized={self._materialized_layers} "
+                  f"mem_active={mem_active/1e9:.3f}GB budget={budget_bytes/1e9:.3f}GB", file=_sys.stderr)
+        while len(self._materialized_layers) > 1 and mem_active > budget_bytes:
+            oldest = self._materialized_layers.pop(0)
+            oldest_module = self._all_layers.get(oldest)
+            before = mem_active
+            if oldest_module is not None:
+                self._evict_layer(oldest, oldest_module)
+            mx.synchronize()
+            mx.clear_cache()
+            try:
+                mem_active = mx.get_active_memory()
+            except AttributeError:
+                mem_active = mx.metal.get_active_memory()
+            if debug:
+                import sys as _sys
+                print(f"[flash-evict] evicted L{oldest}: {before/1e9:.3f}GB -> {mem_active/1e9:.3f}GB", file=_sys.stderr)
 
     def _ensure_selective_loader(self):
         if self._selective_loader is not None:
@@ -448,6 +574,7 @@ class PipelinedExecutor:
         mx.synchronize()
         prof.record_compute_interval(t_p3_0, time.perf_counter(), f"L{layer_idx}_p3_mlp")
         
+        self._maybe_evict(layer_idx, layer)
         return x
 
 
@@ -586,4 +713,5 @@ class PipelinedExecutor:
                 mx.eval(cache.keys, cache.values)
         mx.synchronize()
 
+        self._maybe_evict(layer_idx, layer)
         return x
