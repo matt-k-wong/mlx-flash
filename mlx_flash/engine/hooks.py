@@ -144,7 +144,7 @@ class PipeliningHook(InferenceHook):
             
         # Initialize Executor and Prefetchers lazily
         if self._executor is None:
-            from .strategies import PipelinedDenseStrategy, PipelinedMoEStrategy
+            from .strategies import PipelinedDenseStrategy, PipelinedMoEStrategy, PipelinedHybridStrategy
             from ..pipeline.executor import PipelinedExecutor
             
             # Find the mmap_cache from the model or engine
@@ -152,7 +152,7 @@ class PipeliningHook(InferenceHook):
             if mmap_cache is None and hasattr(ctx.engine.model, 'manager'):
                  mmap_cache = getattr(ctx.engine.model.manager.model, 'mmap_cache', None)
             
-            self._executor = PipelinedExecutor(mmap_cache)
+            self._executor = PipelinedExecutor(mmap_cache, self.config)
             
             # Setup MoE Prefetcher if needed
             from ..moe.manager import MoEPrefetcher, ExpertCache
@@ -162,11 +162,26 @@ class PipeliningHook(InferenceHook):
             
             self._dense_strategy = PipelinedDenseStrategy(self._executor)
             self._moe_strategy = PipelinedMoEStrategy(self._executor, self._moe_prefetcher)
+            self._hybrid_strategy = PipelinedHybridStrategy(self._executor)
 
         self._executor.disable_prefetch = getattr(ctx.engine, '_is_warmup', False)
 
         # Assign strategies per layer
         for i, layer in enumerate(ctx.engine.layers):
+            # Nemotron-H-style hybrid blocks: a single `mixer` submodule
+            # whose type (Mamba2/Attention/MLP/MoE) is picked per-layer via
+            # `block_type`, with no separate attention + MLP pair. Must be
+            # checked before the MoE/dense split below -- that split's
+            # getattr(layer, "mlp", getattr(layer, "mixer", None)) fallback
+            # would otherwise route a Mamba2 or Attention block into the
+            # dense strategy, which calls the mixer a second time with
+            # neither mask nor cache (see execute_hybrid_block's docstring).
+            if hasattr(layer, "block_type") and hasattr(layer, "mixer"):
+                ctx.metadata[f'strategy_{i}'] = self._hybrid_strategy
+                if hasattr(ctx.engine, 'layer_strategies'):
+                    ctx.engine.layer_strategies[i] = self._hybrid_strategy
+                continue
+
             # Detect MoE layer
             is_moe = False
             mlp = getattr(layer, "mlp", getattr(layer, "mixer", None))

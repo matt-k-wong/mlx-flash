@@ -119,6 +119,24 @@ class FlashEngine(nn.Module):
             self._is_warmup = True
         else: self._is_warmup = False
 
+        # StreamingProfiler is a process-wide singleton, reset once in
+        # __init__ (model load). __call__ runs once per forward pass --
+        # every prefill chunk AND every decode step, not once per
+        # generate() request -- so without this, its io/compute interval
+        # lists accumulate forever across the engine's whole lifetime,
+        # including across separate generate() calls in a long-running
+        # process (e.g. a server). A fresh KV cache (offset == 0 on its
+        # first entry) only occurs on the first forward pass of a new
+        # request, so it's a reliable, call-site-agnostic signal to reset
+        # without needing every caller (FlashEngine.stream_generate, plain
+        # mlx_lm.generate/stream_generate, a server loop, ...) to do it.
+        if not self._is_warmup:
+            cache = kwargs.get("cache")
+            first_cache_entry = cache[0] if isinstance(cache, (list, tuple)) and cache else cache
+            if getattr(first_cache_entry, "offset", None) == 0:
+                from benchmarks.profiler.profiler import StreamingProfiler
+                StreamingProfiler().reset()
+
         self.registry.dispatch("on_generation_start", ctx)
         
         # Execute original model logic (Embedding -> Patched Layers -> Norm -> Head)
