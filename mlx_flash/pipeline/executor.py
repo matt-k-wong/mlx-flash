@@ -25,7 +25,7 @@ class PipelinedExecutor:
         self._materialized_layers = []
         self._all_layers = {}
         self._layer_weight_index = None
-        self._weight_handles = None
+        self._key_to_file = None
         # Issue #4: mx.gather_qmm materializes the FULL (num_experts, ...)
         # weight tensor on any gather, regardless of how few experts the
         # gather actually needs. _selective_loader reads just the needed
@@ -34,14 +34,24 @@ class PipelinedExecutor:
         self._selective_loader = None
 
     def _ensure_weight_index(self):
-        """Build a layer_idx -> [safetensors keys] index and a cache of lazy
-        (0-byte, mmap-backed) weight handles, once, from the model's own
-        safetensors files. Used by _evict_layer to re-lazify a layer's
-        weights without re-opening/re-scanning the files on every eviction."""
+        """Build a layer_idx -> [safetensors keys] index and a key -> source
+        file index, once, from the model's own safetensors files. Does NOT
+        cache any mx.load()-backed array: evaluating an array derived from
+        a cached handle (mx.array(handle)) also evaluates the handle itself,
+        since it's a dependency in the same lazy graph -- and because that
+        handle would otherwise be kept alive for the executor's whole
+        lifetime, its buffer would then stay permanently resident even
+        after the *derived* copy is correctly evicted later. Verified via
+        isolated microbenchmark: one long-lived mx.load() handle, reused
+        across repeated mx.array(handle) -> eval -> del cycles, leaves
+        exactly one tensor's worth of memory permanently resident after the
+        first cycle; a brand new mx.load() call per cycle frees back to
+        zero every time. _evict_layer below re-mx.load()s the needed
+        file(s) fresh on every eviction instead of reusing a cached handle."""
         if self._layer_weight_index is not None:
             return
         self._layer_weight_index = {}
-        self._weight_handles = {}
+        self._key_to_file = {}
         model_path = getattr(self.mmap_cache, "model_path", None) if self.mmap_cache else None
         if not model_path:
             return
@@ -56,10 +66,8 @@ class PipelinedExecutor:
                     header_len = struct.unpack('<Q', f.read(8))[0]
                     header = json.loads(f.read(header_len).decode('utf-8'))
                 keys_in_file = [k for k in header if k != "__metadata__"]
-                if not keys_in_file:
-                    continue
-                self._weight_handles.update(mx.load(str(sf)))
                 for key in keys_in_file:
+                    self._key_to_file[key] = sf
                     m = layer_regex.search(key)
                     if m:
                         self._layer_weight_index.setdefault(int(m.group(1)), []).append(key)
@@ -79,26 +87,37 @@ class PipelinedExecutor:
             return
         import re
         local_regex = re.compile(rf".*?\b(?:layers|h|blocks)\.{layer_idx}\.(.*)")
-        fresh = []
+
+        # Group by source file so a file holding several of this layer's
+        # keys is only re-mx.load()'d once per eviction, not once per key.
+        files_needed = {}
         for key in keys:
-            handle = self._weight_handles.get(key)
-            if handle is None:
-                continue
-            m = local_regex.match(key)
-            if not m:
-                continue
-            local_key = m.group(1)
-            # A multimodal checkpoint can have a SEPARATE "layers.N." tree
-            # (e.g. a vision tower) whose keys collide on the same integer
-            # index as this LM decoder layer -- _layer_weight_index is built
-            # from a global regex match with no awareness of which
-            # top-level module a key belongs to. Only accept a key whose
-            # top-level attribute actually exists on THIS layer_module, so
-            # an unrelated tree's weights are never attempted here.
-            top_attr = local_key.split(".", 1)[0]
-            if not hasattr(layer_module, top_attr):
-                continue
-            fresh.append((local_key, mx.array(handle)))
+            sf = self._key_to_file.get(key)
+            if sf is not None:
+                files_needed.setdefault(sf, []).append(key)
+
+        fresh = []
+        for sf, sf_keys in files_needed.items():
+            loaded = mx.load(str(sf))  # fresh handle every eviction -- see _ensure_weight_index's docstring
+            for key in sf_keys:
+                arr = loaded.get(key)
+                if arr is None:
+                    continue
+                m = local_regex.match(key)
+                if not m:
+                    continue
+                local_key = m.group(1)
+                # A multimodal checkpoint can have a SEPARATE "layers.N." tree
+                # (e.g. a vision tower) whose keys collide on the same integer
+                # index as this LM decoder layer -- _layer_weight_index is built
+                # from a global regex match with no awareness of which
+                # top-level module a key belongs to. Only accept a key whose
+                # top-level attribute actually exists on THIS layer_module, so
+                # an unrelated tree's weights are never attempted here.
+                top_attr = local_key.split(".", 1)[0]
+                if not hasattr(layer_module, top_attr):
+                    continue
+                fresh.append((local_key, arr))
         if fresh:
             layer_module.load_weights(fresh, strict=False)
 
